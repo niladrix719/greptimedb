@@ -29,7 +29,7 @@ use parquet::arrow::arrow_writer::{
 };
 use parquet::arrow::async_writer::AsyncFileWriter;
 use parquet::errors::{ParquetError, Result};
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{KeyValue, ParquetMetaData};
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use tokio_util::sync::CancellationToken;
@@ -163,6 +163,11 @@ impl<W: AsyncFileWriter> ParallelArrowWriter<W> {
             }
         }
         Ok(())
+    }
+
+    /// Adds a key-value entry to the footer, like [`ArrowWriter::append_key_value_metadata`].
+    pub fn append_key_value_metadata(&mut self, kv_metadata: KeyValue) {
+        self.file_writer.append_key_value_metadata(kv_metadata);
     }
 
     /// Writes all buffered rows as a row group, like [`ArrowWriter::flush`].

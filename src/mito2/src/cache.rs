@@ -75,6 +75,7 @@ use crate::sst::file::{RegionFileId, RegionIndexId};
 use crate::sst::parquet::PARQUET_METADATA_KEY;
 use crate::sst::parquet::read_columns::ParquetReadColumns;
 use crate::sst::parquet::reader::MetadataCacheMetrics;
+use crate::sst::parquet::stats::{NanRowGroups, hide_nan_float_stats};
 
 /// Finds a typed shared error through the range-reader I/O wrappers.
 pub(crate) fn find_shared_page_source<E: std::error::Error + Send + Sync + 'static>(
@@ -505,6 +506,17 @@ impl CachedSstMeta {
         };
         // Keep the previous JSON-byte floor and charge the decoded structures as well.
         let region_metadata_weight = region_metadata.estimated_size().max(json.len());
+        // Float min/max statistics leave NaN out. Hide them once here, where
+        // every SST metadata load passes, so no pruning path trusts them.
+        let nan_row_groups = NanRowGroups::from_parquet_metadata(&parquet_metadata);
+        let parquet_metadata = hide_nan_float_stats(parquet_metadata, nan_row_groups.as_ref())
+            .map_err(|e| {
+                InvalidParquetSnafu {
+                    file: file_path,
+                    reason: format!("failed to rebuild statistics: {e}"),
+                }
+                .build()
+            })?;
         let parquet_metadata = Arc::new(strip_region_metadata_from_parquet(parquet_metadata));
         let parquet_metadata_size = parquet_meta_size(&parquet_metadata);
 

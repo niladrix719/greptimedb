@@ -62,6 +62,7 @@ use crate::sst::parquet::flat_format::{
 };
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyWriteFormat};
 use crate::sst::parquet::parallel_writer::ParallelArrowWriter;
+use crate::sst::parquet::stats::NanRowGroups;
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, SstInfo, WriteOptions,
     apply_column_compression, apply_float_field_encoding, apply_internal_column_encoding,
@@ -171,6 +172,13 @@ impl<W: AsyncFileWriter> SstArrowWriter<W> {
         match self {
             SstArrowWriter::Serial(writer) => writer.write(batch).await,
             SstArrowWriter::Parallel(writer) => writer.write(batch).await,
+        }
+    }
+
+    fn append_key_value_metadata(&mut self, kv_metadata: KeyValue) {
+        match self {
+            SstArrowWriter::Serial(writer) => writer.append_key_value_metadata(kv_metadata),
+            SstArrowWriter::Parallel(writer) => writer.append_key_value_metadata(kv_metadata),
         }
     }
 
@@ -544,14 +552,17 @@ where
                 }
             }
             self.check_cancelled()?;
-            self.writer
-                .as_mut()
-                .context(UnexpectedSnafu {
-                    reason: "Missing SST writer during finalization",
-                })?
-                .flush()
-                .await
-                .map_err(map_write_error)?;
+            let writer = self.writer.as_mut().context(UnexpectedSnafu {
+                reason: "Missing SST writer during finalization",
+            })?;
+            if let Some(kv) = stats
+                .nan_row_groups
+                .as_ref()
+                .and_then(|nan| nan.to_key_value())
+            {
+                writer.append_key_value_metadata(kv);
+            }
+            writer.flush().await.map_err(map_write_error)?;
             self.check_cancelled()?;
             // Keep the upload owned until finalization succeeds, so an error
             // still reaches the common abort path.
@@ -770,6 +781,10 @@ where
                 .await
                 .map_err(map_write_error)?;
             self.metrics.write_batch += start.elapsed();
+            stats
+                .nan_row_groups
+                .get_or_insert_with(|| NanRowGroups::new(opts.row_group_size))
+                .update(&arrow_batch);
 
             self.check_cancelled()?;
             stats.update_flat(batch)?;
@@ -935,6 +950,8 @@ struct SourceStats {
     last_primary_key: Option<Bytes>,
     /// Series estimator for computing num_series.
     series_estimator: SeriesEstimator,
+    /// Row groups of the current file holding a NaN.
+    nan_row_groups: Option<NanRowGroups>,
 }
 
 impl SourceStats {

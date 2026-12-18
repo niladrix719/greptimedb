@@ -39,3 +39,21 @@ select ts from prune_float_zero where v = -0.0 order by ts;
 select ts from prune_float_zero where v in (0.0) order by ts;
 
 drop table prune_float_zero;
+
+
+-- NaN sorts above every other float, so flushed rows holding a NaN must keep matching.
+CREATE TABLE prune_float_nan (ts TIMESTAMP TIME INDEX, v DOUBLE);
+
+insert into prune_float_nan values (1, 1.0), (2, 'NaN'::DOUBLE), (3, -1.0);
+
+admin flush_table('prune_float_nan');
+
+select ts from prune_float_nan where v > 2 order by ts;
+
+select ts from prune_float_nan where v = 'NaN'::DOUBLE order by ts;
+
+select ts from prune_float_nan where v != 1.0 order by ts;
+
+select ts from prune_float_nan where v < 0 order by ts;
+
+drop table prune_float_nan;

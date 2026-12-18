@@ -15,20 +15,219 @@
 //! Statistics of parquet SSTs.
 
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use api::v1::SemanticType;
+use common_telemetry::{error, warn};
 use datafusion_common::pruning::PruningStatistics;
 use datafusion_common::{Column, ScalarValue};
-use datatypes::arrow::array::{ArrayRef, BooleanArray, UInt64Array};
+use datatypes::arrow::array::{ArrayRef, AsArray, BooleanArray, UInt64Array};
+use datatypes::arrow::datatypes::{DataType as ArrowDataType, Float32Type, Float64Type};
+use datatypes::arrow::record_batch::RecordBatch;
 use datatypes::data_type::DataType;
-use parquet::file::metadata::RowGroupMetaData;
+use itertools::Itertools;
+use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::{KeyValue, ParquetMetaData, RowGroupMetaData};
+use parquet::file::statistics::{Statistics, ValueStatistics};
+use serde::{Deserialize, Serialize};
 use store_api::metadata::RegionMetadataRef;
 use store_api::storage::ColumnId;
 
 use crate::sst::parquet::flat_format::FlatReadFormat;
 use crate::sst::parquet::format::StatValues;
+
+/// Key of the [NanRowGroups] JSON in the SST key-value metadata.
+pub(crate) const NAN_ROW_GROUPS_KEY: &str = "greptime:nan_row_groups";
+
+/// Row groups whose float columns hold a NaN.
+///
+/// Parquet writers leave NaN out of float min/max statistics, but DataFusion
+/// orders NaN above (and -NaN below) every other float. Pruning a row group
+/// that holds a NaN on those statistics drops rows for predicates such as
+/// `v > 2`, `v = 'NaN'` or `v != 1.0`. The SST writer records where the NaNs
+/// are so that [hide_nan_float_stats] only gives up the statistics of the
+/// affected column chunks.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NanRowGroups {
+    /// Row count of every row group but the last. Row groups are located by
+    /// row offset, so [hide_nan_float_stats] ignores the entry if the file has
+    /// another layout.
+    row_group_size: usize,
+    /// Root column index in the SST schema to the row groups holding a NaN.
+    columns: BTreeMap<usize, BTreeSet<usize>>,
+    /// Rows seen so far by the writer. Not stored.
+    #[serde(skip)]
+    num_rows: usize,
+}
+
+impl NanRowGroups {
+    pub(crate) fn new(row_group_size: usize) -> Self {
+        Self {
+            row_group_size: row_group_size.max(1),
+            columns: BTreeMap::new(),
+            num_rows: 0,
+        }
+    }
+
+    /// Records the NaNs of the next `batch` written to the file.
+    pub(crate) fn update(&mut self, batch: &RecordBatch) {
+        let start = self.num_rows;
+        self.num_rows += batch.num_rows();
+        // A stored entry may say 0. Only `new()` feeds this method, but never divide by it.
+        let row_group_size = self.row_group_size.max(1);
+        for (index, column) in batch.columns().iter().enumerate() {
+            let mark = |row: usize| {
+                self.columns
+                    .entry(index)
+                    .or_default()
+                    .insert((start + row) / row_group_size);
+            };
+            // Values under null slots may be reported too. That only costs pruning.
+            match column.data_type() {
+                ArrowDataType::Float32 => column
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .positions(|v| v.is_nan())
+                    .for_each(mark),
+                ArrowDataType::Float64 => column
+                    .as_primitive::<Float64Type>()
+                    .values()
+                    .iter()
+                    .positions(|v| v.is_nan())
+                    .for_each(mark),
+                // Not produced by the SST schema today: flag every row group
+                // the batch touches rather than decode it.
+                ArrowDataType::Dictionary(_, value_type) if value_type.is_floating() => {
+                    (0..batch.num_rows()).for_each(mark)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Returns the key-value metadata to store in the SST.
+    ///
+    /// A file without the entry is read like one that predates it.
+    pub(crate) fn to_key_value(&self) -> Option<KeyValue> {
+        match serde_json::to_string(self) {
+            Ok(json) => Some(KeyValue::new(NAN_ROW_GROUPS_KEY.to_string(), json)),
+            Err(e) => {
+                error!(e; "Failed to serialize NaN row groups, the SST gets no float min/max pruning");
+                None
+            }
+        }
+    }
+
+    /// Reads the entry an SST writer stored in `metadata`, if any.
+    pub(crate) fn from_parquet_metadata(metadata: &ParquetMetaData) -> Option<Self> {
+        let json = metadata
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == NAN_ROW_GROUPS_KEY)?
+            .value
+            .as_ref()?;
+        serde_json::from_str(json)
+            .inspect_err(|e| {
+                warn!(e; "Failed to parse NaN row groups {json:?}, hiding all float min/max statistics");
+            })
+            .ok()
+    }
+
+    /// Returns whether `metadata` has the row group layout the NaNs were located on.
+    fn matches_layout(&self, metadata: &ParquetMetaData) -> bool {
+        let Some((last, full)) = metadata.row_groups().split_last() else {
+            return true;
+        };
+        i64::try_from(self.row_group_size).is_ok_and(|size| {
+            size > 0 && full.iter().all(|rg| rg.num_rows() == size) && last.num_rows() <= size
+        })
+    }
+
+    fn contains(&self, column: usize, row_group: usize) -> bool {
+        self.columns
+            .get(&column)
+            .is_some_and(|row_groups| row_groups.contains(&row_group))
+    }
+}
+
+/// Removes the min/max statistics of float column chunks that may hold a NaN,
+/// so that every pruning path keeps their row groups. Null counts are kept.
+///
+/// A chunk may hold a NaN if `nan_row_groups` lists it. Without usable
+/// `nan_row_groups` every chunk may: the file predates [NanRowGroups], or its
+/// row groups are not laid out the way the entry says.
+pub(crate) fn hide_nan_float_stats(
+    metadata: ParquetMetaData,
+    nan_row_groups: Option<&NanRowGroups>,
+) -> parquet::errors::Result<ParquetMetaData> {
+    // Checked here, where the writers of memtable parts and the SST loader meet.
+    let nan_row_groups = nan_row_groups.filter(|nan| {
+        let matches = nan.matches_layout(&metadata);
+        if !matches {
+            warn!(
+                "NaN row groups located on row groups of {} rows do not match the file layout, hiding all float min/max statistics",
+                nan.row_group_size
+            );
+        }
+        matches
+    });
+    if nan_row_groups.is_some_and(|nan| nan.columns.is_empty()) {
+        return Ok(metadata);
+    }
+    let schema = metadata.file_metadata().schema_descr_ptr();
+    let may_hold_nan = |row_group: usize, leaf: usize| match nan_row_groups {
+        Some(nan) => nan.contains(schema.get_column_root_idx(leaf), row_group),
+        None => true,
+    };
+
+    let mut builder = metadata.into_builder();
+    let row_groups = builder
+        .take_row_groups()
+        .into_iter()
+        .enumerate()
+        .map(|(row_group, meta)| {
+            let hidden: Vec<bool> = (0..meta.num_columns())
+                .map(|leaf| {
+                    may_hold_nan(row_group, leaf)
+                        && meta.column(leaf).statistics().is_some_and(|stats| {
+                            matches!(stats, Statistics::Float(_) | Statistics::Double(_))
+                                && (stats.min_bytes_opt().is_some()
+                                    || stats.max_bytes_opt().is_some())
+                        })
+                })
+                .collect();
+            if !hidden.contains(&true) {
+                return Ok(meta);
+            }
+            let mut rg_builder = meta.into_builder();
+            let columns = rg_builder
+                .take_columns()
+                .into_iter()
+                .zip(hidden)
+                .map(|(column, hide)| {
+                    if !hide {
+                        return Ok(column);
+                    }
+                    let null_count = column.statistics().and_then(|s| s.null_count_opt());
+                    let stats = match column.column_type() {
+                        PhysicalType::FLOAT => Statistics::Float(ValueStatistics::new(
+                            None, None, None, null_count, false,
+                        )),
+                        _ => Statistics::Double(ValueStatistics::new(
+                            None, None, None, null_count, false,
+                        )),
+                    };
+                    column.into_builder().set_statistics(stats).build()
+                })
+                .collect::<parquet::errors::Result<Vec<_>>>()?;
+            rg_builder.set_column_metadata(columns).build()
+        })
+        .collect::<parquet::errors::Result<Vec<_>>>()?;
+    Ok(builder.set_row_groups(row_groups).build())
+}
 
 /// Statistics for pruning row groups.
 pub(crate) struct RowGroupPruningStats<'a, T> {
@@ -323,5 +522,110 @@ mod tests {
             .downcast_ref::<TimestampMicrosecondArray>()
             .unwrap();
         assert_eq!(9_000_000, max.value(0));
+    }
+
+    /// Writes `values` in row groups of two rows and returns the metadata
+    /// with the [NanRowGroups] entry, like the SST writer does.
+    fn write_float_file(values: Vec<f64>, row_group_size: usize) -> ParquetMetaData {
+        use datatypes::arrow::array::Float64Array;
+        use datatypes::arrow::datatypes::{Field, Schema};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            ArrowDataType::Float64,
+            true,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Float64Array::from(values))])
+                .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(row_group_size))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(props)).unwrap();
+        let mut nan_row_groups = NanRowGroups::new(row_group_size);
+        writer.write(&batch).unwrap();
+        nan_row_groups.update(&batch);
+        writer.append_key_value_metadata(nan_row_groups.to_key_value().unwrap());
+        writer.finish().unwrap()
+    }
+
+    fn max_values(metadata: &ParquetMetaData) -> Vec<Option<f64>> {
+        use datatypes::arrow::array::Float64Array;
+
+        use crate::sst::parquet::format::column_values_by_type;
+
+        let values =
+            column_values_by_type(metadata.row_groups(), &ArrowDataType::Float64, 0, false)
+                .unwrap();
+        let values = values.as_any().downcast_ref::<Float64Array>().unwrap();
+        values.iter().collect()
+    }
+
+    #[test]
+    fn test_hide_nan_float_stats() {
+        // Row groups: [1, 2], [NaN, 3], [4]
+        let metadata = write_float_file(vec![1.0, 2.0, f64::NAN, 3.0, 4.0], 2);
+        assert_eq!(vec![Some(2.0), Some(3.0), Some(4.0)], max_values(&metadata));
+
+        // Only the row group holding the NaN loses its statistics.
+        let nan_row_groups = NanRowGroups::from_parquet_metadata(&metadata).unwrap();
+        let hidden = hide_nan_float_stats(metadata.clone(), Some(&nan_row_groups)).unwrap();
+        assert_eq!(vec![Some(2.0), None, Some(4.0)], max_values(&hidden));
+        let stats = hidden.row_group(1).column(0).statistics().unwrap();
+        assert_eq!(Some(0), stats.null_count_opt());
+
+        // Files without the entry may hold a NaN anywhere.
+        let hidden = hide_nan_float_stats(metadata, None).unwrap();
+        assert_eq!(vec![None, None, None], max_values(&hidden));
+
+        // A file without NaN keeps all statistics.
+        let metadata = write_float_file(vec![1.0, 2.0, 3.0], 2);
+        let nan_row_groups = NanRowGroups::from_parquet_metadata(&metadata).unwrap();
+        let hidden = hide_nan_float_stats(metadata, Some(&nan_row_groups)).unwrap();
+        assert_eq!(vec![Some(2.0), Some(3.0)], max_values(&hidden));
+    }
+
+    /// Replaces the [NanRowGroups] entry of `metadata` with `value`.
+    fn with_nan_entry(metadata: &ParquetMetaData, value: String) -> ParquetMetaData {
+        let file_metadata = metadata.file_metadata();
+        let file_metadata = parquet::file::metadata::FileMetaData::new(
+            file_metadata.version(),
+            file_metadata.num_rows(),
+            None,
+            Some(vec![KeyValue::new(NAN_ROW_GROUPS_KEY.to_string(), value)]),
+            file_metadata.schema_descr_ptr(),
+            None,
+        );
+        parquet::file::metadata::ParquetMetaDataBuilder::new(file_metadata)
+            .set_row_groups(metadata.row_groups().to_vec())
+            .build()
+    }
+
+    #[test]
+    fn test_nan_row_groups_ignored_on_other_layout() {
+        // Row groups of 2 rows: [1, 2], [NaN, 3], [4]. Located on row groups
+        // of 3 rows, the NaN would be in row group 0.
+        let metadata = write_float_file(vec![1.0, 2.0, f64::NAN, 3.0, 4.0], 2);
+        let mut other = NanRowGroups::new(3);
+        other.columns.entry(0).or_default().insert(0);
+        // A stored size of 0 must neither match nor panic.
+        let zero = r#"{"row_group_size":0,"columns":{"0":[0]}}"#.to_string();
+        for value in [other.to_key_value().unwrap().value.unwrap(), zero] {
+            let metadata = with_nan_entry(&metadata, value);
+            let nan_row_groups = NanRowGroups::from_parquet_metadata(&metadata).unwrap();
+            let hidden = hide_nan_float_stats(metadata, Some(&nan_row_groups)).unwrap();
+            assert_eq!(vec![None, None, None], max_values(&hidden));
+        }
+    }
+
+    #[test]
+    fn test_nan_row_groups_malformed_entry() {
+        let metadata = write_float_file(vec![1.0, 2.0, f64::NAN, 3.0, 4.0], 2);
+        for value in ["", "{}", r#"{"row_group_size":"2"}"#] {
+            let metadata = with_nan_entry(&metadata, value.to_string());
+            assert_eq!(None, NanRowGroups::from_parquet_metadata(&metadata));
+        }
     }
 }

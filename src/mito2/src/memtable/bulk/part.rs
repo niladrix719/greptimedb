@@ -73,6 +73,7 @@ use crate::sst::SeriesEstimator;
 use crate::sst::index::IndexOutput;
 use crate::sst::parquet::flat_format::primary_key_column_index;
 use crate::sst::parquet::format::{PrimaryKeyArray, PrimaryKeyArrayBuilder};
+use crate::sst::parquet::stats::{NanRowGroups, hide_nan_float_stats};
 use crate::sst::parquet::{
     COLUMN_INDEX_TRUNCATE_LENGTH, PARQUET_METADATA_KEY, SstInfo, apply_column_compression,
     apply_float_field_encoding, apply_internal_column_encoding,
@@ -1412,6 +1413,7 @@ pub struct BulkPartEncodeMetrics {
 pub struct BulkPartEncoder {
     metadata: RegionMetadataRef,
     writer_props: Option<WriterProperties>,
+    row_group_size: usize,
 }
 
 impl BulkPartEncoder {
@@ -1444,6 +1446,7 @@ impl BulkPartEncoder {
         Ok(Self {
             metadata,
             writer_props,
+            row_group_size,
         })
     }
 }
@@ -1465,6 +1468,7 @@ impl BulkPartEncoder {
                 .context(EncodeMemtableSnafu)?;
         let mut total_rows = 0;
         let mut series_estimator = SeriesEstimator::default();
+        let mut nan_row_groups = NanRowGroups::new(self.row_group_size);
 
         // Process each batch from the iterator
         let mut iter_start = Instant::now();
@@ -1479,6 +1483,7 @@ impl BulkPartEncoder {
             metrics.raw_size += record_batch_estimated_size(&batch);
             let write_start = Instant::now();
             writer.write(&batch).context(EncodeMemtableSnafu)?;
+            nan_row_groups.update(&batch);
             metrics.write_cost += write_start.elapsed();
             total_rows += batch.num_rows();
             iter_start = Instant::now();
@@ -1491,6 +1496,9 @@ impl BulkPartEncoder {
 
         let close_start = Instant::now();
         let file_metadata = writer.close().context(EncodeMemtableSnafu)?;
+        // The part is pruned on this metadata, which never goes through the SST cache.
+        let file_metadata = hide_nan_float_stats(file_metadata, Some(&nan_row_groups))
+            .context(EncodeMemtableSnafu)?;
         metrics.write_cost += close_start.elapsed();
         metrics.encoded_size += buf.len();
         metrics.num_rows += total_rows;
@@ -1531,6 +1539,10 @@ impl BulkPartEncoder {
             writer.write(&part.batch).context(EncodeMemtableSnafu)?;
             writer.finish().context(EncodeMemtableSnafu)?
         };
+        let mut nan_row_groups = NanRowGroups::new(self.row_group_size);
+        nan_row_groups.update(&part.batch);
+        let file_metadata = hide_nan_float_stats(file_metadata, Some(&nan_row_groups))
+            .context(EncodeMemtableSnafu)?;
 
         let buf = Bytes::from(buf);
         let parquet_metadata = Arc::new(file_metadata);
@@ -2343,6 +2355,74 @@ mod tests {
             ])),
             1,
         );
+    }
+
+    /// Whether the `v1` chunk of each row group still has its max statistics.
+    fn has_v1_max(part: &EncodedBulkPart) -> Vec<bool> {
+        use parquet::file::statistics::Statistics;
+
+        part.metadata
+            .parquet_metadata
+            .row_groups()
+            .iter()
+            .map(|rg| {
+                rg.columns().iter().any(|column| {
+                    matches!(column.statistics(), Some(Statistics::Double(s)) if s.max_opt().is_some())
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_encode_hides_stats_of_nan_row_groups() {
+        // Row groups of two rows: [1, 1], [NaN, -1].
+        let metadata = metadata_for_test();
+        let kvs = build_key_values_with_ts_seq_values(
+            &metadata,
+            "a".to_string(),
+            0,
+            1..5,
+            [Some(1.0), Some(1.0), Some(f64::NAN), Some(-1.0)].into_iter(),
+            1,
+        );
+        let schema = to_flat_sst_arrow_schema(&metadata, &FlatSchemaOptions::default());
+        let primary_key_codec = build_primary_key_codec(&metadata);
+        let mut converter =
+            BulkPartConverter::new(&metadata, schema.clone(), 64, primary_key_codec, true);
+        converter.append_key_values(&kvs).unwrap();
+        let bulk_part = converter.convert().unwrap();
+        let encoder = BulkPartEncoder::new(metadata, 2).unwrap();
+
+        let part = encoder.encode_part(&bulk_part).unwrap().unwrap();
+        // Batches that do not end on a row group boundary.
+        let batches = vec![
+            Ok(bulk_part.batch.slice(0, 1)),
+            Ok(bulk_part.batch.slice(1, 3)),
+        ];
+        let part_from_iter = encoder
+            .encode_record_batch_iter(
+                Box::new(batches.into_iter()),
+                schema,
+                bulk_part.min_timestamp,
+                bulk_part.max_timestamp,
+                1..=1,
+                &mut BulkPartEncodeMetrics::default(),
+            )
+            .unwrap()
+            .unwrap();
+
+        for part in [part, part_from_iter] {
+            // Only the row group holding the NaN loses its statistics.
+            assert_eq!(vec![true, false], has_v1_max(&part));
+            // NaN sorts above every other float.
+            check_prune_row_group(
+                &part,
+                Some(Predicate::new(vec![
+                    datafusion_expr::col("v1").gt(datafusion_expr::lit(2.0)),
+                ])),
+                1,
+            );
+        }
     }
 
     #[test]

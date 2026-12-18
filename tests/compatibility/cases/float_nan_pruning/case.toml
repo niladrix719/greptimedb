@@ -1,0 +1,8 @@
+name = "float_nan_pruning"
+reason = "SSTs written before the NaN row group entry in the Parquet key-value metadata must not be pruned on float min/max statistics, which leave NaN out."
+introduced_by = "Issue #10452"
+topologies = ["distributed", "standalone"]
+from_range = ["*"]
+to_range = [">=v1.4.0-alpha.0"]
+features = ["table", "sst", "float", "read"]
+owner = "storage"

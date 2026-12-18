@@ -87,6 +87,10 @@ pending. DDL cancellation retains its existing scheduling fence and priority.
   `tests/compatibility/manifest/table_compaction/` and
   `tests/compatibility/manifest/pending_tails/`.
 - **SST/Parquet layout** (`sst/`): readers must stay compatible with existing files.
+- **Float min/max statistics** (`sst/parquet/stats.rs`): Parquet leaves NaN out of them. Every
+  writer of row-group metadata must record `NanRowGroups`, and every loader must pass
+  `hide_nan_float_stats` before pruning. SSTs without the entry get no float min/max pruning.
+  Compatibility fixture: `tests/compatibility/cases/float_nan_pruning/`.
 - **Series-index disk limit**: tasks estimate usage from entry sizes in open-region snapshots
   and defer new builds when the shared estimate is full. Cleanup still prunes obsolete
   range entries and expires series indexes to reclaim published usage. Concurrent builds may
